@@ -1,3 +1,4 @@
+
 import os
 import re
 from pathlib import Path
@@ -54,6 +55,14 @@ sunnah_collection = client.get_or_create_collection(
     name="sunnah_book",
     embedding_function=embed_fn
 )
+bahishti_collection = client.get_or_create_collection(
+    name="bahishti_zewar",
+    embedding_function=embed_fn
+)
+tasawaff_collection = client.get_or_create_collection(
+    name="tasawaff_book",
+    embedding_function=embed_fn
+)
 
 
 class QueryRequest(BaseModel):
@@ -94,7 +103,7 @@ def translate_english_query_to_urdu(query: str) -> str:
                         "role": "system",
                         "content": (
                             "Translate the user's Islamic or fiqh question into clear Urdu "
-                            "for semantic search in an Urdu Fatawa database. "
+                            "for semantic search in an Urdu Islamic database. "
                             "Output only the Urdu translation."
                         ),
                     },
@@ -116,21 +125,18 @@ def translate_english_query_to_urdu(query: str) -> str:
 
 def extract_clean_answer(raw_text: str) -> str:
     """
-    Cleans raw fatwa snippet for primary display by stripping repetitive
-    headers ('سوال:' / 'جواب:') and keeping the main direct ruling.
+    Cleans raw snippet for primary display by stripping repetitive
+    headers ('سوال:' / 'جواب:') and keeping the main direct ruling or text.
     """
     cleaned = raw_text.strip()
 
-    # 1. Strip repetitive question block if embedded in text
     if "جواب:" in cleaned:
         cleaned = cleaned.split("جواب:", 1)[-1].strip()
     elif "سوال:" in cleaned and "جواب" in cleaned:
         cleaned = cleaned.split("جواب", 1)[-1].strip()
 
-    # Remove any leading colon or spaces leftover from 'جواب:'
     cleaned = re.sub(r'^[:\s]+', '', cleaned)
 
-    # 2. Extract first 2 paragraphs for a clean direct summary
     paragraphs = [p.strip() for p in cleaned.split("\n") if p.strip()]
 
     summary_paragraphs = []
@@ -145,19 +151,38 @@ def extract_clean_answer(raw_text: str) -> str:
     return paragraphs[0] if paragraphs else raw_text
 
 
+def deduplicate_paragraphs(text: str) -> str:
+    if not text:
+        return text
+    seen = set()
+    cleaned_blocks = []
+    for block in text.split("\n\n"):
+        normalized = " ".join(block.split()).strip()
+        if not normalized or normalized in seen:
+            continue
+        seen.add(normalized)
+        cleaned_blocks.append(block.strip())
+    return "\n\n".join(cleaned_blocks)
+
+
 @app.get("/")
 def health_check():
     return {
         "status": "healthy",
         "service": "Islamic RAG Retrieval API",
         "fatwa_collection_count": fatwa_collection.count(),
-        "sunnah_collection_count": sunnah_collection.count()
+        "sunnah_collection_count": sunnah_collection.count(),
+        "bahishti_zewar_count": bahishti_collection.count(),
+        "tasawaff_collection_count": tasawaff_collection.count(),
     }
 
 
 # ----------------------------------------------------
 # 1. Fatwa Retrieval Endpoint
 # ----------------------------------------------------
+DIST_THRESHOLD = 0.45
+
+
 @app.post("/ask/fatwa")
 @app.post("/ask")  # Fallback for backward compatibility
 async def ask_fatwa(request: QueryRequest):
@@ -168,16 +193,12 @@ async def ask_fatwa(request: QueryRequest):
     is_urdu = is_urdu_query(user_query)
     retrieval_query = user_query if is_urdu else translate_english_query_to_urdu(user_query)
 
-    # If the English query was translated to Urdu, evaluate distance as Urdu query
-    effective_urdu_search = is_urdu or is_urdu_query(retrieval_query)
-    DIST_THRESHOLD = 0.45 if effective_urdu_search else 0.70
-
     try:
         query_embeddings = embed_fn([retrieval_query])
         search_results = fatwa_collection.query(
             query_embeddings=query_embeddings,
-            n_results=1,  # STRICTLY 1 to eliminate the wrong second reference
-            include=["documents", "metadatas", "distances"]
+            n_results=1,
+            include=["documents", "metadatas", "distances"],
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Fatwa Search Error: {str(e)}")
@@ -186,51 +207,45 @@ async def ask_fatwa(request: QueryRequest):
     metas = search_results["metadatas"][0] if search_results.get("metadatas") else []
     dists = search_results["distances"][0] if search_results.get("distances") else []
 
-    fallback_msg = (
-        "مطلوبہ مسئلہ فراہم کردہ فتاویٰ کے ریکارڈ میں دستیاب نہیں ہے۔"
-        if is_urdu
-        else "The ruling is not available in the verified records."
-    )
+    dist = float(dists[0]) if dists else None
+    print(f"[FATWA] query={retrieval_query!r} | top_dist={dist} | threshold={DIST_THRESHOLD}")
+
+    urdu_fallback = "مطلوبہ مسئلہ فراہم کردہ فتاویٰ کے ریکارڈ میں دستیاب نہیں ہے۔"
+    english_fallback = "The ruling is not available in the verified records."
 
     valid_sources = []
-    if docs and dists and metas:
+    if docs and dist is not None and metas:
         doc = docs[0]
         meta = metas[0]
-        dist = dists[0]
 
         if dist <= DIST_THRESHOLD:
             retrieved_question = meta.get("question", "")
-
             reference_data = {
                 "fatwa_number": meta.get("fatwa_number") or meta.get("id"),
                 "title": retrieved_question,
                 "category": meta.get("category"),
                 "sub_category": meta.get("sub_category"),
                 "url": meta.get("url"),
-                "distance": round(float(dist), 4),
-                "snippet": doc
+                "distance": round(dist, 4),
+                "snippet": doc,
             }
             cleaned_reference = {k: v for k, v in reference_data.items() if v is not None}
             valid_sources.append(cleaned_reference)
 
     if not valid_sources:
-        english_fallback, warning = safe_translate_to_english(fallback_msg)
-        payload = {
-            "answer": fallback_msg,
-            "english_translation": english_fallback or fallback_msg,
-            "sources": []
+        return {
+            "answer": urdu_fallback if is_urdu else english_fallback,
+            "english_translation": english_fallback,
+            "sources": [],
         }
-        if warning:
-            payload["translation_warning"] = warning
-        return payload
 
-    primary_clean_answer = extract_clean_answer(valid_sources[0]["snippet"])
+    primary_clean_answer = deduplicate_paragraphs(extract_clean_answer(valid_sources[0]["snippet"]))
     english_answer, warning = safe_translate_to_english(primary_clean_answer)
 
     payload = {
         "answer": primary_clean_answer,
-        "english_translation": english_answer,
-        "sources": valid_sources
+        "english_translation": deduplicate_paragraphs(english_answer) if english_answer else "",
+        "sources": valid_sources,
     }
     if warning:
         payload["translation_warning"] = warning
@@ -294,7 +309,7 @@ async def ask_sunnah(request: QueryRequest):
         target_section = "ولیمہ"
     elif any(k in user_query for k in ["بچہ", "ولادت", "عقیقہ", "نام رکھنا"]):
         target_section = "بچہ ہونے کے وقت کی سنتیں"
-    elif any(k in user_query for k in ["موت", "ج جنازہ", "دفن", "میت"]):
+    elif any(k in user_query for k in ["موت", "جنازہ", "دفن", "میت"]):
         target_section = "موت اور اس کے بعد کی سنتیں"
     elif any(k in user_query for k in ["معاشرت", "سلام", "آپس میں"]):
         target_section = "معاشرت کی چند سنتیں"
@@ -340,7 +355,6 @@ async def ask_sunnah(request: QueryRequest):
     primary_snippet = ""
     valid_sources = []
 
-    # 1. Fetch exact section match via keyword intent
     if target_section:
         try:
             exact_res = sunnah_collection.get(
@@ -359,7 +373,6 @@ async def ask_sunnah(request: QueryRequest):
         except Exception:
             pass
 
-    # 2. Fallback to vector search if no keyword match was caught
     if not valid_sources:
         try:
             query_embeddings = embed_fn([user_query])
@@ -401,6 +414,143 @@ async def ask_sunnah(request: QueryRequest):
         "answer": primary_snippet,
         "english_translation": english_answer,
         "sources": valid_sources
+    }
+    if warning:
+        payload["translation_warning"] = warning
+
+    return payload
+
+
+# ----------------------------------------------------
+# 3. Bahishti Zewar Retrieval Endpoint
+# ----------------------------------------------------
+BOOK_DIST_THRESHOLD = 0.55
+
+
+@app.post("/ask/bahishti-zewar")
+async def ask_bahishti_zewar(request: QueryRequest):
+    user_query = request.query.strip()
+    if not user_query:
+        raise HTTPException(status_code=400, detail="Query cannot be empty.")
+
+    is_urdu = is_urdu_query(user_query)
+    retrieval_query = user_query if is_urdu else translate_english_query_to_urdu(user_query)
+
+    try:
+        query_embeddings = embed_fn([retrieval_query])
+        search_results = bahishti_collection.query(
+            query_embeddings=query_embeddings,
+            n_results=1,
+            include=["documents", "metadatas", "distances"],
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Bahishti Zewar Search Error: {str(e)}")
+
+    docs = search_results["documents"][0] if search_results.get("documents") else []
+    metas = search_results["metadatas"][0] if search_results.get("metadatas") else []
+    dists = search_results["distances"][0] if search_results.get("distances") else []
+
+    dist = float(dists[0]) if dists else None
+    print(f"[BAHSIHTI] query={retrieval_query!r} | top_dist={dist} | threshold={BOOK_DIST_THRESHOLD}")
+
+    urdu_fallback = "مطلوبہ موضوع بہشتی زیور کے ریکارڈ میں دستیاب نہیں ہے۔"
+    english_fallback = "The topic is not available in the Bahishti Zewar records."
+
+    valid_sources = []
+    if docs and dist is not None and metas and dist <= BOOK_DIST_THRESHOLD:
+        meta = metas[0]
+        reference_data = {
+            "book_title": meta.get("book_title", "بہشتی زیور"),
+            "author": meta.get("author", "حکیم الامت مجدد ملت مولانا اشرف علی تھانوی نور اللہ مرقدہ"),
+            "heading": meta.get("heading"),
+            "chunk_id": meta.get("chunk_id"),
+            "paragraph_ids": meta.get("paragraph_ids"),
+            "distance": round(dist, 4),
+            "snippet": docs[0],
+        }
+        valid_sources.append({k: v for k, v in reference_data.items() if v is not None})
+
+    if not valid_sources:
+        return {
+            "answer": urdu_fallback if is_urdu else english_fallback,
+            "english_translation": english_fallback,
+            "sources": [],
+        }
+
+    primary_clean_answer = deduplicate_paragraphs(extract_clean_answer(valid_sources[0]["snippet"]))
+    english_answer, warning = safe_translate_to_english(primary_clean_answer)
+
+    payload = {
+        "answer": primary_clean_answer,
+        "english_translation": deduplicate_paragraphs(english_answer) if english_answer else "",
+        "sources": valid_sources,
+    }
+    if warning:
+        payload["translation_warning"] = warning
+
+    return payload
+
+
+# ----------------------------------------------------
+# 4. Tasawwuf Book Retrieval Endpoint
+# ----------------------------------------------------
+@app.post("/ask/tasawaff")
+async def ask_tasawaff(request: QueryRequest):
+    user_query = request.query.strip()
+    if not user_query:
+        raise HTTPException(status_code=400, detail="Query cannot be empty.")
+
+    is_urdu = is_urdu_query(user_query)
+    retrieval_query = user_query if is_urdu else translate_english_query_to_urdu(user_query)
+
+    try:
+        query_embeddings = embed_fn([retrieval_query])
+        search_results = tasawaff_collection.query(
+            query_embeddings=query_embeddings,
+            n_results=1,
+            include=["documents", "metadatas", "distances"],
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Tasawwuf Search Error: {str(e)}")
+
+    docs = search_results["documents"][0] if search_results.get("documents") else []
+    metas = search_results["metadatas"][0] if search_results.get("metadatas") else []
+    dists = search_results["distances"][0] if search_results.get("distances") else []
+
+    dist = float(dists[0]) if dists else None
+    print(f"[TASAWWAFF] query={retrieval_query!r} | top_dist={dist} | threshold={BOOK_DIST_THRESHOLD}")
+
+    urdu_fallback = "مطلوبہ موضوع راہِ سلوک کے آداب اور حقوقِ شیخ کے ریکارڈ میں دستیاب نہیں ہے۔"
+    english_fallback = "The topic is not available in the Tasawwuf records."
+
+    valid_sources = []
+    if docs and dist is not None and metas and dist <= BOOK_DIST_THRESHOLD:
+        meta = metas[0]
+        reference_data = {
+            "book_title": meta.get("book_title", "راہِ سلوک کے آداب اور حقوقِ شیخ"),
+            "author": meta.get("author", "حضرت مولانا شاہ حکیم محمد اختر صاحب رحمۃ اللہ علیہ"),
+            "chapter": meta.get("chapter"),
+            "section": meta.get("section"),
+            "record_id": meta.get("record_id"),
+            "distance": round(dist, 4),
+            "snippet": docs[0],
+        }
+        valid_sources.append({k: v for k, v in reference_data.items() if v is not None})
+
+    if not valid_sources:
+        return {
+            "answer": urdu_fallback if is_urdu else english_fallback,
+            "english_translation": english_fallback,
+            "sources": [],
+        }
+
+    primary_clean_answer = deduplicate_paragraphs(extract_clean_answer(valid_sources[0]["snippet"]))
+    english_answer, warning = safe_translate_to_english(primary_clean_answer)
+
+    payload = {
+        "answer": primary_clean_answer,
+        "english_translation": deduplicate_paragraphs(english_answer) if english_answer else "",
+        "sources": valid_sources,
     }
     if warning:
         payload["translation_warning"] = warning
