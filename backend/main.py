@@ -1,4 +1,3 @@
-
 import os
 import re
 from pathlib import Path
@@ -14,6 +13,7 @@ except ImportError:
 import chromadb
 import requests
 from chromadb.utils.embedding_functions import SentenceTransformerEmbeddingFunction
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -25,6 +25,8 @@ from translation import (
     TranslationError,
     translate_to_english,
 )
+
+load_dotenv()
 
 app = FastAPI(title="Islamic RAG Retrieval API")
 
@@ -381,7 +383,8 @@ async def ask_sunnah(request: QueryRequest):
 
     if not valid_sources:
         try:
-            query_embeddings = embed_fn([user_query])
+            retrieval_query = user_query if is_urdu_query(user_query) else translate_english_query_to_urdu(user_query)
+            query_embeddings = embed_fn([retrieval_query])
             search_results = sunnah_collection.query(
                 query_embeddings=query_embeddings,
                 n_results=1,
@@ -526,31 +529,37 @@ async def ask_tasawaff(request: QueryRequest):
     dist = float(dists[0]) if dists else None
     print(f"[TASAWWAFF] query={retrieval_query!r} | top_dist={dist} | threshold={BOOK_DIST_THRESHOLD}")
 
-    urdu_fallback = "مطلوبہ موضوع راہِ سلوک کے آداب اور حقوقِ شیخ کے ریکارڈ میں دستیاب نہیں ہے۔"
+    urdu_fallback = "مطلوبہ موضوع تصوف کے ریکارڈ میں دستیاب نہیں ہے۔"
     english_fallback = "The topic is not available in the Tasawwuf records."
 
+    matched_doc = None
     valid_sources = []
     if docs and dist is not None and metas and dist <= BOOK_DIST_THRESHOLD:
         meta = metas[0]
+        matched_doc = docs[0]
+        book_name = (
+            meta.get("book_title")
+            or meta.get("book_name")
+            or "راہِ سلوک کے آداب اور حقوقِ شیخ"
+        )
+        author_name = (
+            meta.get("author")
+            or "حضرت مولانا شاہ حکیم محمد اختر صاحب رحمۃ اللہ علیہ"
+        )
         reference_data = {
-            "book_title": meta.get("book_title", "راہِ سلوک کے آداب اور حقوقِ شیخ"),
-            "author": meta.get("author", "حضرت مولانا شاہ حکیم محمد اختر صاحب رحمۃ اللہ علیہ"),
-            "chapter": meta.get("chapter"),
-            "section": meta.get("section"),
-            "record_id": meta.get("record_id"),
-            "distance": round(dist, 4),
-            "snippet": docs[0],
+            "book_title": book_name,
+            "author": author_name,
         }
-        valid_sources.append({k: v for k, v in reference_data.items() if v is not None})
+        valid_sources.append({k: v for k, v in reference_data.items() if v})
 
-    if not valid_sources:
+    if not valid_sources or not matched_doc:
         return {
             "answer": urdu_fallback if is_urdu else english_fallback,
             "english_translation": english_fallback,
             "sources": [],
         }
 
-    primary_clean_answer = deduplicate_paragraphs(extract_clean_answer(valid_sources[0]["snippet"]))
+    primary_clean_answer = deduplicate_paragraphs(extract_clean_answer(matched_doc))
     english_answer, warning = safe_translate_to_english(primary_clean_answer)
 
     payload = {
@@ -564,6 +573,9 @@ async def ask_tasawaff(request: QueryRequest):
     return payload
 
 
+# ----------------------------------------------------
+# 5. Tazkia data Retrieval Endpoint
+# ----------------------------------------------------
 @app.post("/ask/tazkia")
 async def ask_tazkia(request: QueryRequest):
     user_query = request.query.strip()
@@ -571,9 +583,13 @@ async def ask_tazkia(request: QueryRequest):
         raise HTTPException(status_code=400, detail="Query cannot be empty.")
 
     is_urdu = is_urdu_query(user_query)
+<<<<<<< HEAD
     retrieval_query = (
         user_query if is_urdu else translate_english_query_to_urdu(user_query)
     )
+=======
+    retrieval_query = user_query if is_urdu else translate_english_query_to_urdu(user_query)
+>>>>>>> origin/main
 
     try:
         query_embeddings = embed_fn([retrieval_query])
@@ -588,8 +604,15 @@ async def ask_tazkia(request: QueryRequest):
     docs = search_results["documents"][0] if search_results.get("documents") else []
     metadatas = search_results["metadatas"][0] if search_results.get("metadatas") else []
     distances = search_results["distances"][0] if search_results.get("distances") else []
+
+    top_dist = float(distances[0]) if distances else None
+    print(f"[TAZKIA] query={retrieval_query!r} | top_dist={top_dist} | threshold={BOOK_DIST_THRESHOLD}")
+
     sources = []
     for document, metadata, distance in zip(docs, metadatas, distances):
+        dist_val = float(distance)
+        if dist_val > BOOK_DIST_THRESHOLD:
+            continue
         sources.append(
             {
                 "document_id": metadata.get("document_id"),
@@ -600,12 +623,13 @@ async def ask_tazkia(request: QueryRequest):
                 "language": metadata.get("language"),
                 "chunk_id": metadata.get("chunk_id"),
                 "possibly_truncated": metadata.get("possibly_truncated", False),
-                "distance": round(float(distance), 4),
+                "distance": round(dist_val, 4),
                 "snippet": document,
             }
         )
 
     if not sources:
+<<<<<<< HEAD
         not_found = (
             "متعلقہ مضمون فراہم کردہ تزکیہ مواد میں دستیاب نہیں۔"
             if is_urdu
@@ -615,14 +639,23 @@ async def ask_tazkia(request: QueryRequest):
         payload = {
             "answer": not_found,
             "english_translation": english_translation or not_found,
+=======
+        urdu_fallback = "متعلقہ مضمون فراہم کردہ تزکیہ مواد میں دستیاب نہیں۔"
+        english_fallback = "No relevant passage was found in the Tazkia dataset."
+        return {
+            "answer": urdu_fallback if is_urdu else english_fallback,
+            "english_translation": english_fallback,
+>>>>>>> origin/main
             "sources": [],
         }
-        if warning:
-            payload["translation_warning"] = warning
-        return payload
 
-    answer = sources[0]["snippet"]
-    english_answer, warning = safe_translate_to_english(answer)
+    answer = deduplicate_paragraphs(extract_clean_answer(sources[0]["snippet"]))
+    if is_urdu_query(answer):
+        english_answer, warning = safe_translate_to_english(answer)
+        english_answer = deduplicate_paragraphs(english_answer) if english_answer else ""
+    else:
+        english_answer, warning = answer, None
+
     payload = {
         "answer": answer,
         "english_translation": english_answer,
