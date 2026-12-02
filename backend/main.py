@@ -63,6 +63,11 @@ tasawaff_collection = client.get_or_create_collection(
     name="tasawaff_book",
     embedding_function=embed_fn
 )
+tazkia_collection = client.get_or_create_collection(
+    name="tazkia_collection",
+    embedding_function=embed_fn,
+    metadata={"hnsw:space": "cosine"},
+)
 
 
 class QueryRequest(BaseModel):
@@ -555,6 +560,70 @@ async def ask_tasawaff(request: QueryRequest):
     if warning:
         payload["translation_warning"] = warning
 
+    return payload
+
+
+@app.post("/ask/tazkia")
+async def ask_tazkia(request: QueryRequest):
+    user_query = request.query.strip()
+    if not user_query:
+        raise HTTPException(status_code=400, detail="Query cannot be empty.")
+
+    try:
+        query_embeddings = embed_fn([user_query])
+        search_results = tazkia_collection.query(
+            query_embeddings=query_embeddings,
+            n_results=3,
+            include=["documents", "metadatas", "distances"],
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Tazkia Search Error: {str(e)}")
+
+    docs = search_results["documents"][0] if search_results.get("documents") else []
+    metadatas = search_results["metadatas"][0] if search_results.get("metadatas") else []
+    distances = search_results["distances"][0] if search_results.get("distances") else []
+    sources = []
+    for document, metadata, distance in zip(docs, metadatas, distances):
+        sources.append(
+            {
+                "document_id": metadata.get("document_id"),
+                "title": metadata.get("title"),
+                "section": metadata.get("section"),
+                "topic": metadata.get("topic"),
+                "source": metadata.get("source"),
+                "language": metadata.get("language"),
+                "chunk_id": metadata.get("chunk_id"),
+                "possibly_truncated": metadata.get("possibly_truncated", False),
+                "distance": round(float(distance), 4),
+                "snippet": document,
+            }
+        )
+
+    if not sources:
+        not_found = (
+            "متعلقہ مضمون فراہم کردہ تزکیہ مواد میں دستیاب نہیں۔"
+            if is_urdu_query(user_query)
+            else "No relevant passage was found in the Tazkia dataset."
+        )
+        english_translation, warning = safe_translate_to_english(not_found)
+        payload = {
+            "answer": not_found,
+            "english_translation": english_translation or not_found,
+            "sources": [],
+        }
+        if warning:
+            payload["translation_warning"] = warning
+        return payload
+
+    answer = sources[0]["snippet"]
+    english_answer, warning = safe_translate_to_english(answer)
+    payload = {
+        "answer": answer,
+        "english_translation": english_answer,
+        "sources": sources,
+    }
+    if warning:
+        payload["translation_warning"] = warning
     return payload
 
 
