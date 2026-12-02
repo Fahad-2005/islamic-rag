@@ -1,24 +1,24 @@
 import argparse
-import csv
 import hashlib
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
+from urllib.parse import urlparse
 
 import chromadb
 from chromadb.utils.embedding_functions import SentenceTransformerEmbeddingFunction
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR.parent / "data"
-DEFAULT_CSV_PATH = DATA_DIR / "Tazkia_Data.xlsx - Sheet1.csv"
+DEFAULT_JSON_PATH = DATA_DIR / "tazkia_data.json"
 CHROMA_PATH = BASE_DIR / "chroma_store"
 COLLECTION_NAME = "tazkia_collection"
 EMBEDDING_MODEL = "BAAI/bge-m3"
 CHUNK_SIZE_TOKENS = 500
 CHUNK_OVERLAP_TOKENS = 75
 BATCH_SIZE = 64
-SOURCE_NAME = "Tazkia_Data.xlsx - Sheet1.csv"
 EXCEL_CELL_LIMIT = 32767
 
 
@@ -31,6 +31,7 @@ class TazkiaDocument:
     row_number: int
     title: str
     content: str
+    source_url: str
     possibly_truncated: bool
 
 
@@ -57,37 +58,64 @@ def normalize_text(text: str) -> str:
     return "\n".join(normalized_lines).strip()
 
 
-def load_documents(csv_path: Path) -> tuple[list[TazkiaDocument], int]:
-    with csv_path.open("r", encoding="utf-8-sig", newline="") as csv_file:
-        reader = csv.DictReader(csv_file)
-        required_columns = {"title", "content"}
-        if not reader.fieldnames or not required_columns.issubset(reader.fieldnames):
-            raise ValueError("Tazkia CSV must contain 'title' and 'content' columns.")
+def load_documents(json_path: Path) -> tuple[list[TazkiaDocument], int]:
+    with json_path.open("r", encoding="utf-8-sig") as json_file:
+        rows = json.load(json_file)
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("Tazkia JSON must be a non-empty array of records.")
 
-        documents = []
-        seen_records = set()
-        duplicates = 0
-        for row_number, row in enumerate(reader, start=1):
-            raw_title = row.get("title") or ""
-            raw_content = row.get("content") or ""
-            title = normalize_text(raw_title)
-            content = normalize_text(raw_content)
-            if not title or not content:
-                raise ValueError(f"Tazkia CSV row {row_number} has a missing title or content.")
+    documents = []
+    seen_records = set()
+    duplicates = 0
+    for row_number, row in enumerate(rows, start=1):
+        if not isinstance(row, dict):
+            raise ValueError(f"Tazkia JSON record {row_number} must be an object.")
 
-            fingerprint = (title, content)
-            if fingerprint in seen_records:
-                duplicates += 1
-                continue
-            seen_records.add(fingerprint)
-            documents.append(
-                TazkiaDocument(
-                    row_number=row_number,
-                    title=title,
-                    content=content,
-                    possibly_truncated=len(raw_content.strip()) >= EXCEL_CELL_LIMIT - 1,
-                )
+        raw_title = row.get("title")
+        raw_content = row.get("content")
+        raw_source_url = row.get("source")
+        if not all(isinstance(value, str) for value in (raw_title, raw_content, raw_source_url)):
+            raise ValueError(
+                f"Tazkia JSON record {row_number} must contain string fields "
+                "'title', 'content', and 'source'."
             )
+
+        title = normalize_text(raw_title)
+        content = normalize_text(raw_content)
+        source_url = raw_source_url.strip()
+        parsed_url = urlparse(source_url)
+        if not title or not content:
+            raise ValueError(
+                f"Tazkia JSON record {row_number} has a missing title or content."
+            )
+        if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc:
+            raise ValueError(
+                f"Tazkia JSON record {row_number} has an invalid source URL."
+            )
+
+        possibly_truncated = row.get(
+            "possibly_truncated",
+            len(raw_content.strip()) >= EXCEL_CELL_LIMIT - 1,
+        )
+        if not isinstance(possibly_truncated, bool):
+            raise ValueError(
+                f"Tazkia JSON record {row_number} has an invalid possibly_truncated value."
+            )
+
+        fingerprint = (title, content, source_url)
+        if fingerprint in seen_records:
+            duplicates += 1
+            continue
+        seen_records.add(fingerprint)
+        documents.append(
+            TazkiaDocument(
+                row_number=row_number,
+                title=title,
+                content=content,
+                source_url=source_url,
+                possibly_truncated=possibly_truncated,
+            )
+        )
     return documents, duplicates
 
 
@@ -196,7 +224,7 @@ def chunk_document(
                     "title": record.title,
                     "section": section,
                     "topic": section,
-                    "source": SOURCE_NAME,
+                    "source": record.source_url,
                     "language": "ur",
                     "chunk_id": chunk_id,
                     "possibly_truncated": record.possibly_truncated,
@@ -223,11 +251,11 @@ def load_tokenizer() -> Tokenizer:
     return AutoTokenizer.from_pretrained(EMBEDDING_MODEL, local_files_only=True)
 
 
-def run_tazkia_ingestion(csv_path: Path = DEFAULT_CSV_PATH) -> int:
-    if not csv_path.is_file():
-        raise FileNotFoundError(f"Tazkia CSV not found: {csv_path}")
+def run_tazkia_ingestion(json_path: Path = DEFAULT_JSON_PATH) -> int:
+    if not json_path.is_file():
+        raise FileNotFoundError(f"Tazkia JSON not found: {json_path}")
 
-    records, duplicate_count = load_documents(csv_path)
+    records, duplicate_count = load_documents(json_path)
     tokenizer = load_tokenizer()
     chunks_by_document = {}
     for record in records:
@@ -254,19 +282,30 @@ def run_tazkia_ingestion(csv_path: Path = DEFAULT_CSV_PATH) -> int:
         metadata={"hnsw:space": "cosine"},
     )
 
+    existing_ids_by_document = {}
+    desired_ids_by_document = {}
+    all_chunks = []
     for document_id, chunks in chunks_by_document.items():
         current = collection.get(where={"document_id": document_id}, include=[])
-        existing_ids = set(current["ids"])
-        desired_ids = {chunk.id for chunk in chunks}
+        existing_ids_by_document[document_id] = set(current["ids"])
+        desired_ids_by_document[document_id] = {chunk.id for chunk in chunks}
+        all_chunks.extend(chunks)
 
-        for start in range(0, len(chunks), BATCH_SIZE):
-            batch = chunks[start:start + BATCH_SIZE]
-            collection.upsert(
-                ids=[chunk.id for chunk in batch],
-                documents=[chunk.document for chunk in batch],
-                metadatas=[chunk.metadata for chunk in batch],
-            )
+    for start in range(0, len(all_chunks), BATCH_SIZE):
+        batch = all_chunks[start:start + BATCH_SIZE]
+        collection.upsert(
+            ids=[chunk.id for chunk in batch],
+            documents=[chunk.document for chunk in batch],
+            metadatas=[chunk.metadata for chunk in batch],
+        )
+        print(
+            f"Upserted {min(start + len(batch), len(all_chunks))}/"
+            f"{len(all_chunks)} chunks.",
+            flush=True,
+        )
 
+    for document_id, existing_ids in existing_ids_by_document.items():
+        desired_ids = desired_ids_by_document[document_id]
         stale_ids = existing_ids - desired_ids
         if stale_ids:
             collection.delete(ids=sorted(stale_ids))
@@ -277,9 +316,14 @@ def run_tazkia_ingestion(csv_path: Path = DEFAULT_CSV_PATH) -> int:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Ingest the Tazkia Urdu dataset into ChromaDB.")
-    parser.add_argument("--csv", type=Path, default=DEFAULT_CSV_PATH, help="Path to the Tazkia CSV.")
+    parser.add_argument(
+        "--json",
+        type=Path,
+        default=DEFAULT_JSON_PATH,
+        help="Path to the Tazkia JSON file.",
+    )
     args = parser.parse_args()
-    run_tazkia_ingestion(args.csv)
+    run_tazkia_ingestion(args.json)
 
 
 if __name__ == "__main__":

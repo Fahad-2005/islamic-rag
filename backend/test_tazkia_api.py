@@ -28,7 +28,7 @@ class FakeCollection:
                     "title": "اصل عنوان",
                     "section": "اصل سرخی",
                     "topic": "اصل سرخی",
-                    "source": "Tazkia_Data.xlsx - Sheet1.csv",
+                    "source": "https://tazkia.example/article",
                     "language": "ur",
                     "chunk_id": "tazkia_123_0001",
                     "possibly_truncated": False,
@@ -63,19 +63,37 @@ class TazkiaApiTests(unittest.TestCase):
 
     def test_urdu_and_english_queries_retrieve_source_metadata(self):
         queries = ["نماز کے فرائض کیا ہیں؟", "What are the obligations of prayer?"]
+        translated_english_query = "نماز کے فرائض کیا ہیں"
 
         for query in queries:
-            with patch.object(self.main, "safe_translate_to_english", return_value=(None, None)):
+            with (
+                patch.object(
+                    self.main,
+                    "safe_translate_to_english",
+                    return_value=(None, None),
+                ),
+                patch.object(
+                    self.main,
+                    "translate_english_query_to_urdu",
+                    return_value=translated_english_query,
+                ) as translate_query,
+            ):
                 response = asyncio.run(
                     self.main.ask_tazkia(self.main.QueryRequest(query=query))
                 )
 
-            self.assertEqual(self.embedding_function.queries[-1], query)
+            is_urdu = self.main.is_urdu_query(query)
+            expected_query = query if is_urdu else translated_english_query
+            self.assertEqual(self.embedding_function.queries[-1], expected_query)
+            if is_urdu:
+                translate_query.assert_not_called()
+            else:
+                translate_query.assert_called_once_with(query)
             self.assertEqual(response["sources"][0]["title"], "اصل عنوان")
             self.assertEqual(response["sources"][0]["section"], "اصل سرخی")
             self.assertEqual(
                 response["sources"][0]["source"],
-                "Tazkia_Data.xlsx - Sheet1.csv",
+                "https://tazkia.example/article",
             )
             self.assertEqual(
                 self.collection.query_arguments["n_results"],
@@ -89,6 +107,13 @@ class TazkiaApiTests(unittest.TestCase):
             )
 
         self.assertEqual(error.exception.status_code, 400)
+
+    def test_health_response_includes_tazkia_chunk_count(self):
+        self.collection.count = lambda: 5
+
+        response = self.main.health_check()
+
+        self.assertEqual(response["tazkia_collection_count"], 5)
 
 
 if __name__ == "__main__":

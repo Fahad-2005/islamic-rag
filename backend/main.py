@@ -179,6 +179,7 @@ def health_check():
         "sunnah_collection_count": sunnah_collection.count(),
         "bahishti_zewar_count": bahishti_collection.count(),
         "tasawaff_collection_count": tasawaff_collection.count(),
+        "tazkia_collection_count": tazkia_collection.count(),
     }
 
 
@@ -569,8 +570,13 @@ async def ask_tazkia(request: QueryRequest):
     if not user_query:
         raise HTTPException(status_code=400, detail="Query cannot be empty.")
 
+    is_urdu = is_urdu_query(user_query)
+    retrieval_query = (
+        user_query if is_urdu else translate_english_query_to_urdu(user_query)
+    )
+
     try:
-        query_embeddings = embed_fn([user_query])
+        query_embeddings = embed_fn([retrieval_query])
         search_results = tazkia_collection.query(
             query_embeddings=query_embeddings,
             n_results=3,
@@ -602,7 +608,7 @@ async def ask_tazkia(request: QueryRequest):
     if not sources:
         not_found = (
             "متعلقہ مضمون فراہم کردہ تزکیہ مواد میں دستیاب نہیں۔"
-            if is_urdu_query(user_query)
+            if is_urdu
             else "No relevant passage was found in the Tazkia dataset."
         )
         english_translation, warning = safe_translate_to_english(not_found)
