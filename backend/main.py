@@ -240,8 +240,10 @@ def judge_candidates(
 def format_bilingual_answer(
     raw_text: str,
     sources: list[dict[str, Any]],
+    keep_all_paragraphs: bool = False,
 ) -> dict[str, Any]:
-    clean_answer = deduplicate_paragraphs(extract_clean_answer(raw_text))
+    base_text = deduplicate_paragraphs(raw_text) if keep_all_paragraphs else deduplicate_paragraphs(extract_clean_answer(raw_text))
+    clean_answer = base_text
     if is_urdu_query(clean_answer):
         english_answer, warning = safe_translate_to_english(clean_answer)
         english_translation = deduplicate_paragraphs(english_answer) if english_answer else ""
@@ -256,6 +258,39 @@ def format_bilingual_answer(
     if warning:
         payload["translation_warning"] = warning
     return payload
+
+
+def fetch_full_tazkia_section(selected: dict[str, Any]) -> tuple[str, str, bool]:
+    """
+    If a Tazkia record is split across parts like '(1/3)', '(2/3)', '(3/3)',
+    fetches all parts sharing the same base title and merges them in order.
+    """
+    meta = selected.get("metadata") or {}
+    title = (meta.get("title") or "").strip()
+    match = re.match(r"^(.*?)\s*\((\d+)/(\d+)\)$", title)
+    if not match:
+        return selected["text"], title, False
+
+    base_title = match.group(1).strip()
+    total_parts = int(match.group(3))
+
+    ordered_texts: list[str] = []
+    for part_num in range(1, total_parts + 1):
+        part_title = f"{base_title} ({part_num}/{total_parts})"
+        res = tazkia_collection.get(
+            where={"title": part_title},
+            include=["documents"],
+        )
+        docs = res.get("documents") or []
+        if docs and docs[0]:
+            cleaned = re.sub(
+                r"^.*?\(\d+/\d+\)\s*", "", docs[0].strip(), count=1
+            ).strip()
+            ordered_texts.append(cleaned or docs[0].strip())
+
+    if ordered_texts:
+        return f"{base_title}\n\n" + "\n\n".join(ordered_texts), base_title, True
+    return selected["text"], title, False
 
 
 @app.get("/")
@@ -677,14 +712,19 @@ async def ask_tazkia(request: QueryRequest):
         }
 
     meta = selected["metadata"]
+    full_text, clean_title, is_merged = fetch_full_tazkia_section(selected)
     section_url = meta.get("source") or meta.get("url")
     source_entry = {
         "url": section_url,
         "source": section_url,
-        "title": meta.get("title"),
+        "title": clean_title,
     }
     valid_sources = [{k: v for k, v in source_entry.items() if v is not None}]
-    return format_bilingual_answer(selected["text"], valid_sources)
+    return format_bilingual_answer(
+        full_text,
+        valid_sources,
+        keep_all_paragraphs=is_merged,
+    )
 
 
 if __name__ == "__main__":
